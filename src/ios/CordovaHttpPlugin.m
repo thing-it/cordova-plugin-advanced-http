@@ -12,12 +12,10 @@
 
 - (void)addRequest:(NSNumber*)reqId forTask:(NSURLSessionDataTask*)task;
 - (void)removeRequest:(NSNumber*)reqId;
-- (void)setRequestHeaders:(NSDictionary*)headers forManager:(SM_AFHTTPSessionManager*)manager;
 - (void)handleSuccess:(NSMutableDictionary*)dictionary withResponse:(NSHTTPURLResponse*)response andData:(id)data;
 - (void)handleError:(NSMutableDictionary*)dictionary withResponse:(NSHTTPURLResponse*)response error:(NSError*)error;
 - (NSNumber*)getStatusCode:(NSError*) error;
 - (NSMutableDictionary*)copyHeaderFields:(NSDictionary*)headerFields;
-- (void)setTimeout:(NSTimeInterval)timeout forManager:(SM_AFHTTPSessionManager*)manager;
 - (void)setRedirect:(bool)redirect forManager:(SM_AFHTTPSessionManager*)manager;
 
 @end
@@ -26,14 +24,24 @@
     SM_AFSecurityPolicy *securityPolicy;
     NSURLCredential *x509Credential;
     NSMutableDictionary *reqDict;
+    // Session managers shared across requests, keyed by response type and redirect setting.
+    // Sharing them lets NSURLSession reuse connections instead of doing a new TCP and TLS
+    // handshake per request. A manager is configured once when created and never changed
+    // afterwards; everything request-specific (serializer, headers, timeout) lives on the
+    // NSURLRequest. Guarded by @synchronized (self), like securityPolicy and x509Credential.
+    NSMutableDictionary<NSString*, SM_AFHTTPSessionManager*> *managers;
 }
 
 - (void)pluginInitialize {
     securityPolicy = [SM_AFSecurityPolicy policyWithPinningMode:AFSSLPinningModeNone];
     reqDict = [NSMutableDictionary dictionary];
+    managers = [NSMutableDictionary dictionary];
 }
 
 - (void)addRequest:(NSNumber*)reqId forTask:(NSURLSessionDataTask*)task {
+    if (task == nil) {
+        return; // request serialization failed; the failure callback has been scheduled
+    }
     @synchronized (reqDict) {
         [reqDict setObject:task forKey:reqId];
     }
@@ -45,16 +53,99 @@
     }
 }
 
-- (void)setRequestSerializer:(NSString*)serializerName forManager:(SM_AFHTTPSessionManager*)manager {
-    if ([serializerName isEqualToString:@"json"]) {
-        manager.requestSerializer = [SM_AFJSONRequestSerializer serializer];
-    } else if ([serializerName isEqualToString:@"utf8"]) {
-        manager.requestSerializer = [TextRequestSerializer serializer];
-    } else if ([serializerName isEqualToString:@"raw"]) {
-        manager.requestSerializer = [BinaryRequestSerializer serializer];
+// Returns the shared manager for this response type and redirect setting, creating it on first
+// use. The response serializer, redirect block and auth challenge block are session-level, so
+// they are part of the key and set only here.
+- (SM_AFHTTPSessionManager*)managerForResponseType:(NSString*)responseType followRedirect:(bool)followRedirect {
+    NSString *serializerKind;
+    if ([responseType isEqualToString:@"download"]) {
+        serializerKind = @"download";
+    } else if ([responseType isEqualToString:@"text"] || [responseType isEqualToString:@"json"]) {
+        serializerKind = @"text";
     } else {
-        manager.requestSerializer = [SM_AFHTTPRequestSerializer serializer];
+        serializerKind = @"binary";
     }
+    NSString *key = [NSString stringWithFormat:@"%@|%@", serializerKind, followRedirect ? @"follow" : @"nofollow"];
+
+    @synchronized (self) {
+        SM_AFHTTPSessionManager *manager = managers[key];
+        if (manager == nil) {
+            manager = [SM_AFHTTPSessionManager manager];
+            [self setResponseSerializer:serializerKind forManager:manager];
+            [self setRedirect:followRedirect forManager:manager];
+            [self setupAuthChallengeBlock:manager];
+            managers[key] = manager;
+        }
+        return manager;
+    }
+}
+
+// Drops all shared managers so the next request gets one with the current trust policy and
+// client credential. Requests already in flight finish on their old session, which is then
+// invalidated (releasing it and its delegate). Callers must hold @synchronized (self).
+- (void)resetManagers {
+    for (SM_AFHTTPSessionManager *manager in managers.allValues) {
+        [manager invalidateSessionCancelingTasks:NO];
+    }
+    [managers removeAllObjects];
+}
+
+// A fresh serializer per request: headers and timeout are request-specific, so they must not be
+// written into anything shared between concurrent requests.
+- (SM_AFHTTPRequestSerializer*)requestSerializerNamed:(NSString*)serializerName headers:(NSDictionary*)headers timeout:(NSTimeInterval)timeout {
+    SM_AFHTTPRequestSerializer *serializer;
+    if ([serializerName isEqualToString:@"json"]) {
+        serializer = [SM_AFJSONRequestSerializer serializer];
+    } else if ([serializerName isEqualToString:@"utf8"]) {
+        serializer = [TextRequestSerializer serializer];
+    } else if ([serializerName isEqualToString:@"raw"]) {
+        serializer = [BinaryRequestSerializer serializer];
+    } else {
+        serializer = [SM_AFHTTPRequestSerializer serializer];
+    }
+
+    [headers enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+        [serializer setValue:obj forHTTPHeaderField:key];
+    }];
+    [serializer setTimeoutInterval:timeout];
+    return serializer;
+}
+
+// Starts a task for an already serialized request on a shared manager. Mirrors what
+// SM_AFHTTPSessionManager's convenience methods do, but without touching the manager's own
+// request serializer.
+- (NSURLSessionDataTask*)startTaskWithManager:(SM_AFHTTPSessionManager*)manager
+                                      request:(NSMutableURLRequest*)request
+                           serializationError:(NSError*)serializationError
+                                     streamed:(BOOL)streamed
+                                      success:(void (^)(NSURLSessionTask *task, id responseObject))success
+                                      failure:(void (^)(NSURLSessionTask *task, NSError *error))failure {
+    if (serializationError != nil || request == nil) {
+        NSError *error = serializationError ?: [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadURL userInfo:nil];
+        dispatch_async(manager.completionQueue ?: dispatch_get_main_queue(), ^{
+            failure(nil, error);
+        });
+        return nil;
+    }
+
+    [request setHTTPShouldHandleCookies:NO];
+
+    __block NSURLSessionDataTask *task = nil;
+    void (^completion)(NSURLResponse *, id, NSError *) = ^(NSURLResponse * __unused response, id responseObject, NSError *error) {
+        if (error) {
+            failure(task, error);
+        } else {
+            success(task, responseObject);
+        }
+    };
+
+    if (streamed) {
+        task = [manager uploadTaskWithStreamedRequest:request progress:nil completionHandler:completion];
+    } else {
+        task = [manager dataTaskWithRequest:request uploadProgress:nil downloadProgress:nil completionHandler:completion];
+    }
+    [task resume];
+    return task;
 }
 
 - (void)setupAuthChallengeBlock:(SM_AFHTTPSessionManager*)manager {
@@ -64,7 +155,8 @@
     // setServerTrustMode:/setClientAuthMode: reassign them on another thread is a data race that
     // can leave the block messaging a deallocated policy object (EXC_BAD_ACCESS in
     // evaluateServerTrust:forDomain:). Capturing local snapshots keeps the objects alive for the
-    // lifetime of the request, regardless of concurrent reassignment.
+    // lifetime of the manager; when the policy changes, resetManagers drops the manager so new
+    // requests pick up the new snapshot.
     SM_AFSecurityPolicy *policy;
     NSURLCredential *clientCredential;
     @synchronized (self) {
@@ -98,12 +190,6 @@
     }];
 }
 
-- (void)setRequestHeaders:(NSDictionary*)headers forManager:(SM_AFHTTPSessionManager*)manager {
-    [headers enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
-        [manager.requestSerializer setValue:obj forHTTPHeaderField:key];
-    }];
-}
-
 - (void)setRedirect:(bool)followRedirect forManager:(SM_AFHTTPSessionManager*)manager {
     [manager setTaskWillPerformHTTPRedirectionBlock:^NSURLRequest * _Nonnull(NSURLSession * _Nonnull session,
         NSURLSessionTask * _Nonnull task, NSURLResponse * _Nonnull response, NSURLRequest * _Nonnull request) {
@@ -116,12 +202,10 @@
     }];
 }
 
-- (void)setTimeout:(NSTimeInterval)timeout forManager:(SM_AFHTTPSessionManager*)manager {
-    [manager.requestSerializer setTimeoutInterval:timeout];
-}
-
-- (void)setResponseSerializer:(NSString*)responseType forManager:(SM_AFHTTPSessionManager*)manager {
-    if ([responseType isEqualToString: @"text"] || [responseType isEqualToString: @"json"]) {
+- (void)setResponseSerializer:(NSString*)serializerKind forManager:(SM_AFHTTPSessionManager*)manager {
+    if ([serializerKind isEqualToString: @"download"]) {
+        manager.responseSerializer = [SM_AFHTTPResponseSerializer serializer];
+    } else if ([serializerKind isEqualToString: @"text"]) {
         manager.responseSerializer = [TextResponseSerializer serializer];
     } else {
         manager.responseSerializer = [BinaryResponseSerializer serializer];
@@ -212,22 +296,15 @@
 }
 
 - (void)executeRequestWithoutData:(CDVInvokedUrlCommand*)command withMethod:(NSString*) method {
-    SM_AFHTTPSessionManager *manager = [SM_AFHTTPSessionManager manager];
-
     NSString *url = [command.arguments objectAtIndex:0];
     NSDictionary *headers = [command.arguments objectAtIndex:1];
-    NSTimeInterval connectTimeout = [[command.arguments objectAtIndex:2] doubleValue];
     NSTimeInterval readTimeout = [[command.arguments objectAtIndex:3] doubleValue];
     bool followRedirect = [[command.arguments objectAtIndex:4] boolValue];
     NSString *responseType = [command.arguments objectAtIndex:5];
     NSNumber *reqId = [command.arguments objectAtIndex:6];
 
-    [self setRequestSerializer: @"default" forManager: manager];
-    [self setupAuthChallengeBlock: manager];
-    [self setRequestHeaders: headers forManager: manager];
-    [self setTimeout:readTimeout forManager:manager];
-    [self setRedirect:followRedirect forManager:manager];
-    [self setResponseSerializer:responseType forManager:manager];
+    SM_AFHTTPSessionManager *manager = [self managerForResponseType:responseType followRedirect:followRedirect];
+    SM_AFHTTPRequestSerializer *serializer = [self requestSerializerNamed:@"default" headers:headers timeout:readTimeout];
 
     CordovaHttpPlugin* __weak weakSelf = self;
     [[SDNetworkActivityIndicator sharedActivityIndicator] startActivity];
@@ -248,7 +325,6 @@
             CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:dictionary];
             [weakSelf.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
             [[SDNetworkActivityIndicator sharedActivityIndicator] stopActivity];
-            [manager invalidateSessionCancelingTasks:YES];
         };
 
         void (^onFailure)(NSURLSessionTask *, NSError *) = ^(NSURLSessionTask *task, NSError *error) {
@@ -260,10 +336,11 @@
             CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsDictionary:dictionary];
             [weakSelf.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
             [[SDNetworkActivityIndicator sharedActivityIndicator] stopActivity];
-            [manager invalidateSessionCancelingTasks:YES];
         };
 
-        NSURLSessionDataTask *task = [manager downloadTaskWithHTTPMethod:method URLString:url parameters:nil progress:nil success:onSuccess failure:onFailure];
+        NSError *serializationError = nil;
+        NSMutableURLRequest *request = [serializer requestWithMethod:method URLString:url parameters:nil error:&serializationError];
+        NSURLSessionDataTask *task = [self startTaskWithManager:manager request:request serializationError:serializationError streamed:NO success:onSuccess failure:onFailure];
         [self addRequest:reqId forTask:task];
     }
     @catch (NSException *exception) {
@@ -273,24 +350,17 @@
 }
 
 - (void)executeRequestWithData:(CDVInvokedUrlCommand*)command withMethod:(NSString*)method {
-    SM_AFHTTPSessionManager *manager = [SM_AFHTTPSessionManager manager];
-
     NSString *url = [command.arguments objectAtIndex:0];
     NSDictionary *data = [command.arguments objectAtIndex:1];
     NSString *serializerName = [command.arguments objectAtIndex:2];
     NSDictionary *headers = [command.arguments objectAtIndex:3];
-    NSTimeInterval connectTimeout = [[command.arguments objectAtIndex:4] doubleValue];
     NSTimeInterval readTimeout = [[command.arguments objectAtIndex:5] doubleValue];
     bool followRedirect = [[command.arguments objectAtIndex:6] boolValue];
     NSString *responseType = [command.arguments objectAtIndex:7];
     NSNumber *reqId = [command.arguments objectAtIndex:8];
 
-    [self setRequestSerializer: serializerName forManager: manager];
-    [self setupAuthChallengeBlock: manager];
-    [self setRequestHeaders: headers forManager: manager];
-    [self setTimeout:readTimeout forManager:manager];
-    [self setRedirect:followRedirect forManager:manager];
-    [self setResponseSerializer:responseType forManager:manager];
+    SM_AFHTTPSessionManager *manager = [self managerForResponseType:responseType followRedirect:followRedirect];
+    SM_AFHTTPRequestSerializer *serializer = [self requestSerializerNamed:serializerName headers:headers timeout:readTimeout];
 
     CordovaHttpPlugin* __weak weakSelf = self;
     [[SDNetworkActivityIndicator sharedActivityIndicator] startActivity];
@@ -339,7 +409,6 @@
             CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:dictionary];
             [weakSelf.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
             [[SDNetworkActivityIndicator sharedActivityIndicator] stopActivity];
-            [manager invalidateSessionCancelingTasks:YES];
         };
 
         void (^onFailure)(NSURLSessionTask *, NSError *) = ^(NSURLSessionTask *task, NSError *error) {
@@ -351,15 +420,17 @@
             CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsDictionary:dictionary];
             [weakSelf.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
             [[SDNetworkActivityIndicator sharedActivityIndicator] stopActivity];
-            [manager invalidateSessionCancelingTasks:YES];
         };
 
-        NSURLSessionDataTask *task;
-        if ([serializerName isEqualToString:@"multipart"]) {
-            task = [manager uploadTaskWithHTTPMethod:method URLString:url parameters:nil constructingBodyWithBlock:constructBody progress:nil success:onSuccess failure:onFailure];
+        NSError *serializationError = nil;
+        NSMutableURLRequest *request;
+        BOOL streamed = [serializerName isEqualToString:@"multipart"];
+        if (streamed) {
+            request = [serializer multipartFormRequestWithMethod:method URLString:url parameters:nil constructingBodyWithBlock:constructBody error:&serializationError];
         } else {
-            task = [manager uploadTaskWithHTTPMethod:method URLString:url parameters:data progress:nil success:onSuccess failure:onFailure];
+            request = [serializer requestWithMethod:method URLString:url parameters:data error:&serializationError];
         }
+        NSURLSessionDataTask *task = [self startTaskWithManager:manager request:request serializationError:serializationError streamed:streamed success:onSuccess failure:onFailure];
         [self addRequest:reqId forTask:task];
     }
     @catch (NSException *exception) {
@@ -394,6 +465,7 @@
     if (newPolicy != nil) {
         @synchronized (self) {
             securityPolicy = newPolicy;
+            [self resetManagers];
         }
     }
 
@@ -408,6 +480,7 @@
     if ([mode isEqualToString:@"none"]) {
       @synchronized (self) {
         x509Credential = nil;
+        [self resetManagers];
       }
       pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK];
     }
@@ -450,6 +523,7 @@
 
             @synchronized (self) {
                 self->x509Credential = [NSURLCredential credentialWithIdentity:identity certificates: trustCertificates persistence:NSURLCredentialPersistenceForSession];
+                [self resetManagers];
             }
             CFRelease(items);
 
@@ -489,28 +563,26 @@
 }
 
 - (void)uploadFiles:(CDVInvokedUrlCommand*)command {
-    SM_AFHTTPSessionManager *manager = [SM_AFHTTPSessionManager manager];
-
     NSString *url = [command.arguments objectAtIndex:0];
     NSDictionary *headers = [command.arguments objectAtIndex:1];
     NSArray *filePaths = [command.arguments objectAtIndex: 2];
     NSArray *names = [command.arguments objectAtIndex: 3];
-    NSTimeInterval connectTimeout = [[command.arguments objectAtIndex:4] doubleValue];
     NSTimeInterval readTimeout = [[command.arguments objectAtIndex:5] doubleValue];
     bool followRedirect = [[command.arguments objectAtIndex:6] boolValue];
     NSString *responseType = [command.arguments objectAtIndex:7];
     NSNumber *reqId = [command.arguments objectAtIndex:8];
 
-    [self setRequestHeaders: headers forManager: manager];
-    [self setTimeout:readTimeout forManager:manager];
-    [self setRedirect:followRedirect forManager:manager];
-    [self setResponseSerializer:responseType forManager:manager];
+    // Shared managers always carry the auth challenge block, so file uploads are now subject to
+    // the configured server trust mode (previously they used default system trust only).
+    SM_AFHTTPSessionManager *manager = [self managerForResponseType:responseType followRedirect:followRedirect];
+    SM_AFHTTPRequestSerializer *serializer = [self requestSerializerNamed:@"default" headers:headers timeout:readTimeout];
 
     CordovaHttpPlugin* __weak weakSelf = self;
     [[SDNetworkActivityIndicator sharedActivityIndicator] startActivity];
 
     @try {
-        NSURLSessionDataTask *task = [manager POST:url parameters:nil constructingBodyWithBlock:^(id<AFMultipartFormData> formData) {
+        NSError *serializationError = nil;
+        NSMutableURLRequest *request = [serializer multipartFormRequestWithMethod:@"POST" URLString:url parameters:nil constructingBodyWithBlock:^(id<AFMultipartFormData> formData) {
             NSError *error;
             for (int i = 0; i < [filePaths count]; i++) {
                 NSString *filePath = (NSString *) [filePaths objectAtIndex:i];
@@ -529,7 +601,9 @@
                 [[SDNetworkActivityIndicator sharedActivityIndicator] stopActivity];
                 return;
             }
-        } progress:nil success:^(NSURLSessionTask *task, id responseObject) {
+        } error:&serializationError];
+
+        void (^onSuccess)(NSURLSessionTask *, id) = ^(NSURLSessionTask *task, id responseObject) {
             [weakSelf removeRequest:reqId];
 
             NSMutableDictionary *dictionary = [NSMutableDictionary dictionary];
@@ -538,7 +612,9 @@
             CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:dictionary];
             [weakSelf.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
             [[SDNetworkActivityIndicator sharedActivityIndicator] stopActivity];
-        } failure:^(NSURLSessionTask *task, NSError *error) {
+        };
+
+        void (^onFailure)(NSURLSessionTask *, NSError *) = ^(NSURLSessionTask *task, NSError *error) {
             [weakSelf removeRequest:reqId];
 
             NSMutableDictionary *dictionary = [NSMutableDictionary dictionary];
@@ -547,7 +623,9 @@
             CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsDictionary:dictionary];
             [weakSelf.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
             [[SDNetworkActivityIndicator sharedActivityIndicator] stopActivity];
-        }];
+        };
+
+        NSURLSessionDataTask *task = [self startTaskWithManager:manager request:request serializationError:serializationError streamed:YES success:onSuccess failure:onFailure];
         [self addRequest:reqId forTask:task];
     }
     @catch (NSException *exception) {
@@ -557,21 +635,17 @@
 }
 
 - (void)downloadFile:(CDVInvokedUrlCommand*)command {
-    SM_AFHTTPSessionManager *manager = [SM_AFHTTPSessionManager manager];
-    manager.responseSerializer = [SM_AFHTTPResponseSerializer serializer];
-
     NSString *url = [command.arguments objectAtIndex:0];
     NSDictionary *headers = [command.arguments objectAtIndex:1];
     NSString *filePath = [command.arguments objectAtIndex: 2];
-    NSTimeInterval connectTimeout = [[command.arguments objectAtIndex:3] doubleValue];
     NSTimeInterval readTimeout = [[command.arguments objectAtIndex:4] doubleValue];
     bool followRedirect = [[command.arguments objectAtIndex:5] boolValue];
     NSNumber *reqId = [command.arguments objectAtIndex:6];
 
-    [self setRequestHeaders: headers forManager: manager];
-    [self setupAuthChallengeBlock: manager];
-    [self setTimeout:readTimeout forManager:manager];
-    [self setRedirect:followRedirect forManager:manager];
+    // Downloads get their own shared manager (plain AFHTTPResponseSerializer), so they no longer
+    // swap the response serializer of a manager other requests use.
+    SM_AFHTTPSessionManager *manager = [self managerForResponseType:@"download" followRedirect:followRedirect];
+    SM_AFHTTPRequestSerializer *serializer = [self requestSerializerNamed:@"default" headers:headers timeout:readTimeout];
 
     if ([filePath hasPrefix:@"file://"]) {
         filePath = [filePath substringFromIndex:7];
@@ -581,7 +655,9 @@
     [[SDNetworkActivityIndicator sharedActivityIndicator] startActivity];
 
     @try {
-        NSURLSessionDataTask *task = [manager GET:url parameters:nil progress: nil success:^(NSURLSessionTask *task, id responseObject) {
+        NSError *serializationError = nil;
+        NSMutableURLRequest *request = [serializer requestWithMethod:@"GET" URLString:url parameters:nil error:&serializationError];
+        NSURLSessionDataTask *task = [self startTaskWithManager:manager request:request serializationError:serializationError streamed:NO success:^(NSURLSessionTask *task, id responseObject) {
             [weakSelf removeRequest:reqId];
             /*
              *
